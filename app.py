@@ -11,7 +11,7 @@ import db
 from calculator import FACTOR_NOTES, FACTORS, compute
 
 INDIA_PER_CAPITA_KG_DAY = 5.3
-GROQ_MODEL = "llama-3.3-70b-versatile"  # check the Groq console for currently available models
+GROQ_MODEL = "openai/gpt-oss-20b" # check the Groq console for currently available models
 CATEGORY_ICONS = {
     "Transport": "🚲",
     "Food": "🥗",
