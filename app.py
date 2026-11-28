@@ -1,14 +1,17 @@
 """Eco AI — a personal carbon footprint tracker built with Streamlit."""
 
+import os
 from datetime import date
 
 import pandas as pd
 import streamlit as st
+from groq import Groq
 
 import db
 from calculator import FACTOR_NOTES, FACTORS, compute
 
 INDIA_PER_CAPITA_KG_DAY = 5.3
+GROQ_MODEL = "llama-3.3-70b-versatile"  # check the Groq console for currently available models
 CATEGORY_ICONS = {
     "Transport": "🚲",
     "Food": "🥗",
@@ -16,10 +19,10 @@ CATEGORY_ICONS = {
     "Waste": "♻️",
 }
 CATEGORY_COLORS = {
-    "Transport": "#23845b",
-    "Food": "#83b879",
-    "Home energy": "#e4b85c",
-    "Waste": "#6aa8a0",
+    "Transport": "#2f855a",
+    "Food": "#79a96b",
+    "Home energy": "#dfad4e",
+    "Waste": "#68a7a0",
 }
 CATEGORY_TIPS = {
     "Transport": "Try replacing a few solo car or two-wheeler trips with public transit, carpooling, cycling, or walking.",
@@ -49,10 +52,10 @@ st.markdown(
       .eyebrow { color:#39815e; text-transform:uppercase; font-weight:800; letter-spacing:.12em; font-size:.72rem; }
       .hero h1 { font-size:clamp(2rem,4vw,3rem); margin:.35rem 0 .45rem; color:#173b2c; }
       .hero p { color:#62786a; margin:0; font-size:1.05rem; max-width:680px; }
-      div[data-testid="stMetric"] { height:174px; min-height:174px; box-sizing:border-box; display:flex; flex-direction:column; justify-content:space-between; background:#fff; border:1px solid var(--line); border-radius:18px; padding:1.05rem 1.15rem; box-shadow:0 5px 18px #1b432108; }
-      div[data-testid="stMetricLabel"] { color:#64796c; min-height:28px; }
+      div[data-testid="stMetric"] { background:#fff; border:1px solid var(--line); border-radius:18px; padding:1.05rem 1.15rem; box-shadow:0 5px 18px #1b432108; }
+      div[data-testid="stMetricLabel"] { color:#64796c; }
       div[data-testid="stMetricValue"] { color:#173b2c; }
-      div[data-testid="stMetricDelta"] { min-height:28px; white-space:nowrap; }
+      .section-kicker { color:#648071; font-size:.9rem; }
       .insight-card,.sdg-card { background:#fff; border:1px solid var(--line); border-radius:16px; padding:1.15rem; min-height:130px; box-shadow:0 4px 16px #1b432108; }
       .insight-card strong,.sdg-card strong { display:block; color:#173b2c; margin:.35rem 0; }
       .insight-card span,.sdg-card span { color:#718176; font-size:.9rem; }
@@ -60,11 +63,78 @@ st.markdown(
       div.stButton > button[kind="primary"], div.stFormSubmitButton > button { background:#23845b; border-color:#23845b; border-radius:10px; }
       div.stButton > button:hover, div.stFormSubmitButton > button:hover { background:#176b47; border-color:#176b47; color:white; }
       [data-testid="stTabs"] button { font-weight:600; }
-      @media (max-width:640px) { .block-container { padding:1rem 1rem 2rem; } .hero { padding:1.35rem; border-radius:18px; } .hero:after { right:2%; top:3%; } div[data-testid="stMetric"] { height:150px; min-height:150px; } }
+      @media (max-width:640px) { .block-container { padding:1rem 1rem 2rem; } .hero { padding:1.35rem; border-radius:18px; } .hero:after { right:2%; top:3%; } }
     </style>
     """,
     unsafe_allow_html=True,
 )
+
+
+# ---------------------------------------------------------------------------
+# Groq AI helpers
+# ---------------------------------------------------------------------------
+def _get_groq_key() -> str | None:
+    """Read the key from Streamlit secrets or the environment (never hard-code it)."""
+    try:
+        key = st.secrets.get("GROQ_API_KEY")
+    except Exception:  # no secrets.toml present
+        key = None
+    return key or os.environ.get("GROQ_API_KEY")
+
+
+@st.cache_resource(show_spinner=False)
+def _groq_client(api_key: str) -> Groq:
+    return Groq(api_key=api_key)
+
+
+def ai_coach_reply(summary: pd.DataFrame, total: float, daily_avg: float, target_kg: float) -> str:
+    """Ask Groq for tailored suggestions based on aggregated monthly totals only."""
+    key = _get_groq_key()
+    if not key:
+        return "AI coach is not configured. Add GROQ_API_KEY to .streamlit/secrets.toml or set it as an environment variable."
+    breakdown = ", ".join(f"{r.category}: {r.emissions_kg:.1f} kg" for r in summary.itertuples())
+    prompt = (
+        f"Monthly footprint: {total:.1f} kg CO2e. Daily average: {daily_avg:.2f} kg "
+        f"(target {target_kg} kg). By category: {breakdown}. "
+        "Give 3 specific, practical ways to reduce this, suited to daily life in India. "
+        "Be concise and don't invent numbers."
+    )
+    try:
+        resp = _groq_client(key).chat.completions.create(
+            model=GROQ_MODEL,
+            messages=[
+                {"role": "system", "content": "You are a friendly, practical carbon-footprint coach."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.4,
+            max_tokens=400,
+        )
+        return resp.choices[0].message.content
+    except Exception as exc:
+        return f"AI coach is unavailable right now: {exc}"
+
+
+def ai_chat_reply(history: list[dict], context: str) -> str:
+    """Free-form chat about the user's footprint, grounded in a short data summary."""
+    key = _get_groq_key()
+    if not key:
+        return "AI chat is not configured. Add GROQ_API_KEY to .streamlit/secrets.toml or set it as an environment variable."
+    system = (
+        "You are Eco AI, a friendly carbon-footprint assistant for users in India. "
+        "Use only the data summary below for the user's numbers; if something is not in it, say so. "
+        "Keep answers short and practical.\n\nData summary:\n" + context
+    )
+    try:
+        resp = _groq_client(key).chat.completions.create(
+            model=GROQ_MODEL,
+            messages=[{"role": "system", "content": system}, *history[-10:]],
+            temperature=0.4,
+            max_tokens=500,
+        )
+        return resp.choices[0].message.content
+    except Exception as exc:
+        return f"AI chat is unavailable right now: {exc}"
+
 
 with st.sidebar:
     st.markdown("## 🌿 Eco AI")
@@ -79,6 +149,11 @@ with st.sidebar:
     with st.expander("About the estimates"):
         st.caption(FACTOR_NOTES)
         st.caption("Emission factors are indicative estimates and should be validated against local, primary sources.")
+    st.divider()
+    if _get_groq_key():
+        st.caption("🤖 AI coach: connected")
+    else:
+        st.caption("🤖 AI coach: add GROQ_API_KEY to enable")
 
 st.markdown(
     "<div class='hero'><div class='eyebrow'>Your climate impact, made actionable</div>"
@@ -99,80 +174,20 @@ def render_sdg_cards() -> None:
         )
 
 
-def render_category_pie(data: pd.DataFrame) -> None:
-    """Render category totals as a pastel-green palette pie chart."""
+def category_chart(data: pd.DataFrame) -> None:
+    """Render category emissions in a compact, readable chart."""
     if data.empty or float(data["co2e_kg"].sum()) <= 0:
         st.info("No measurable emissions recorded for this period yet.")
         return
-    totals = data.groupby("category", as_index=False)["co2e_kg"].sum()
-    pie_spec = {
-        "mark": {"type": "arc", "outerRadius": 118, "stroke": "#ffffff", "strokeWidth": 3},
-        "encoding": {
-            "theta": {"field": "co2e_kg", "type": "quantitative"},
-            "color": {
-                "field": "category", "type": "nominal",
-                "scale": {"domain": list(CATEGORY_COLORS), "range": list(CATEGORY_COLORS.values())},
-                "legend": {"orient": "bottom", "title": None},
-            },
-            "tooltip": [
-                {"field": "category", "type": "nominal", "title": "Category"},
-                {"field": "co2e_kg", "type": "quantitative", "title": "kg CO₂e", "format": ".2f"},
-            ],
-        },
-        "view": {"stroke": None},
-    }
-    st.vega_lite_chart(totals, pie_spec, use_container_width=True)
+    chart_data = data.groupby("category")["co2e_kg"].sum().sort_values(ascending=True)
+    st.bar_chart(chart_data, horizontal=True, color="#39815e", x_label="kg CO₂e", y_label="")
 
 
-def render_daily_line(data: pd.DataFrame, period: pd.Period) -> None:
-    """Render daily total emissions for the selected month."""
+def monthly_trend(data: pd.DataFrame, period: pd.Period) -> None:
     month_dates = pd.date_range(period.start_time.normalize(), period.end_time.normalize(), freq="D")
     daily = data.groupby(data["date"].dt.normalize())["co2e_kg"].sum()
     trend = pd.DataFrame({"Daily emissions (kg CO₂e)": daily.reindex(month_dates, fill_value=0)})
-    trend.index.name = "Date"
-    st.line_chart(trend, use_container_width=True, height=280, color="#23845b")
-
-
-def render_stacked_columns(data: pd.DataFrame, period: pd.Period) -> None:
-    """Render daily emissions as stacked columns, split by category."""
-    month_dates = pd.date_range(period.start_time.normalize(), period.end_time.normalize(), freq="D")
-    if data.empty or float(data["co2e_kg"].sum()) <= 0:
-        st.info("No measurable emissions recorded for this period yet.")
-        return
-    daily_category = (
-        data.groupby([data["date"].dt.normalize(), "category"])["co2e_kg"]
-        .sum()
-        .unstack("category", fill_value=0)
-        .reindex(month_dates, fill_value=0)
-    )
-    daily_category.index.name = "Date"
-    for category in CATEGORY_COLORS:
-        if category not in daily_category.columns:
-            daily_category[category] = 0.0
-    daily_category = daily_category[list(CATEGORY_COLORS)]
-    long_data = daily_category.reset_index().melt(
-        id_vars="Date", var_name="Category", value_name="Emissions (kg CO₂e)"
-    )
-    stacked_spec = {
-        "mark": {"type": "bar", "cornerRadiusTopLeft": 2, "cornerRadiusTopRight": 2},
-        "encoding": {
-            "x": {"field": "Date", "type": "temporal", "timeUnit": "yearmonthdate", "title": "Date", "axis": {"labelAngle": -35}},
-            "y": {"field": "Emissions (kg CO₂e)", "type": "quantitative", "title": "kg CO₂e", "stack": "zero"},
-            "color": {
-                "field": "Category", "type": "nominal",
-                "scale": {"domain": list(CATEGORY_COLORS), "range": list(CATEGORY_COLORS.values())},
-                "legend": {"orient": "bottom", "title": None},
-            },
-            "tooltip": [
-                {"field": "Date", "type": "temporal", "title": "Date", "format": "%b %d"},
-                {"field": "Category", "type": "nominal"},
-                {"field": "Emissions (kg CO₂e)", "type": "quantitative", "format": ".2f"},
-            ],
-        },
-        "height": 280,
-        "view": {"stroke": None},
-    }
-    st.vega_lite_chart(long_data, stacked_spec, use_container_width=True)
+    st.line_chart(trend, use_container_width=True, height=280, color="#39815e")
 
 
 tab_dashboard, tab_calculator, tab_insights, tab_history = st.tabs(
@@ -213,9 +228,9 @@ with tab_dashboard:
     if entries.empty:
         st.info("Your dashboard is ready when you are. Add an activity to see your footprint, trends, and recommendations.")
         st.markdown("**Start with any of these:** transportation · electricity & home energy · food · waste")
-        st.subheader("Your footprint at a glance")
-        empty_cols = st.columns(3)
-        for column, label in zip(empty_cols, ["Monthly footprint", "Daily average", "Sustainability score"]):
+        st.markdown("### Your sustainability snapshot")
+        empty_cols = st.columns(4)
+        for column, label in zip(empty_cols, ["Monthly footprint", "Daily average", "Sustainability score", "Activities logged"]):
             column.metric(label, "—")
     else:
         selected_month = st.selectbox(
@@ -232,24 +247,20 @@ with tab_dashboard:
         score_label = "On track" if daily_average <= target else "Room to improve"
 
         st.subheader("Your footprint at a glance")
-        k1, k2, k3 = st.columns(3, gap="medium")
+        k1, k2, k3, k4 = st.columns(4)
         k1.metric("Monthly footprint", f"{total:,.1f} kg", help="Sum of logged emissions in the selected month.")
         k2.metric("Daily average", f"{daily_average:.1f} kg", delta=f"{daily_average - target:+.1f} vs target", delta_color="inverse")
         k3.metric("Sustainability score", f"{score}/100", help="An indicative progress score based on your average versus the daily benchmark.")
-        st.caption(f"Score status: **{score_label}** · {len(month_view)} activities logged · A simple personal progress indicator, not an official rating.")
+        k4.metric("Activities logged", f"{len(month_view)}")
+        st.caption(f"Score status: **{score_label}** · A simple personal progress indicator, not an official rating.")
 
-        st.subheader("Emissions by category")
-        st.caption("Share of your selected-month footprint by category.")
-        render_category_pie(month_view)
-
-        st.subheader("Monthly emissions trend")
-        line_col, stacked_col = st.columns(2)
-        with line_col:
-            st.markdown("#### Daily total")
-            render_daily_line(month_view, selected_month)
-        with stacked_col:
-            st.markdown("#### Daily emissions by category")
-            render_stacked_columns(month_view, selected_month)
+        left_chart, right_chart = st.columns([1, 1.35])
+        with left_chart:
+            st.subheader("Emissions by category")
+            category_chart(month_view)
+        with right_chart:
+            st.subheader("Monthly trend")
+            monthly_trend(month_view, selected_month)
 
         st.subheader("Personalized next steps")
         category_totals = month_view.groupby("category", as_index=False)["co2e_kg"].sum().sort_values("co2e_kg", ascending=False)
@@ -283,23 +294,53 @@ with tab_insights:
         report = entries[entries["month"] == report_month].copy()
         report_total = float(report["co2e_kg"].sum())
         report_days = min(date.today().day, report_month.days_in_month) if report_month == pd.Period(date.today(), freq="M") else report_month.days_in_month
+        report_daily_avg = report_total / max(report_days, 1)
         a, b = st.columns(2)
         a.metric("Total emissions", f"{report_total:,.2f} kg CO₂e")
-        b.metric("Daily average", f"{report_total / max(report_days, 1):.2f} kg CO₂e")
-        st.markdown("#### Category share")
-        render_category_pie(report)
-        line_col, stacked_col = st.columns(2)
-        with line_col:
-            st.markdown("#### Daily total")
-            render_daily_line(report, report_month)
-        with stacked_col:
-            st.markdown("#### Daily emissions by category")
-            render_stacked_columns(report, report_month)
+        b.metric("Daily average", f"{report_daily_avg:.2f} kg CO₂e")
+        col_chart, col_trend = st.columns([1, 1.4])
+        with col_chart:
+            st.markdown("#### Category comparison")
+            category_chart(report)
+        with col_trend:
+            st.markdown("#### Day-by-day emissions")
+            monthly_trend(report, report_month)
         st.markdown("#### Category summary")
         summary = report.groupby("category", as_index=False).agg(
             activities=("id", "count"), emissions_kg=("co2e_kg", "sum")
         ).sort_values("emissions_kg", ascending=False)
         st.dataframe(summary, hide_index=True, use_container_width=True)
+
+        # ---- AI coach (Groq) -------------------------------------------------
+        st.markdown("#### 🤖 AI coach")
+        st.caption("Sends only your monthly category totals (no notes) to Groq to generate suggestions.")
+        coach_key = f"coach_{report_month}"
+        if st.button("Get personalized suggestions", key="coach_btn"):
+            with st.spinner("Thinking..."):
+                st.session_state[coach_key] = ai_coach_reply(summary, report_total, report_daily_avg, target)
+        if coach_key in st.session_state:
+            st.info(st.session_state[coach_key])
+
+        # ---- Chat about your footprint --------------------------------------
+        with st.expander("💬 Chat with Eco AI about your footprint"):
+            context = (
+                f"Month: {report_month.strftime('%B %Y')}. Total: {report_total:.1f} kg CO2e. "
+                f"Daily average: {report_daily_avg:.2f} kg (target {target} kg). "
+                + ", ".join(f"{r.category}: {r.emissions_kg:.1f} kg" for r in summary.itertuples())
+            )
+            if "chat_history" not in st.session_state:
+                st.session_state.chat_history = []
+            for msg in st.session_state.chat_history:
+                with st.chat_message(msg["role"]):
+                    st.markdown(msg["content"])
+            question = st.chat_input("Ask how to cut your footprint…")
+            if question:
+                st.session_state.chat_history.append({"role": "user", "content": question})
+                with st.spinner("Thinking..."):
+                    answer = ai_chat_reply(st.session_state.chat_history, context)
+                st.session_state.chat_history.append({"role": "assistant", "content": answer})
+                st.rerun()
+
         st.download_button(
             "⬇️ Export monthly report (CSV)",
             data=report.drop(columns=["month"]).to_csv(index=False).encode("utf-8"),
